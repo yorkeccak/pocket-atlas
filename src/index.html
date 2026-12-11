@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#121210" />
+    <meta
+      name="description"
+      content="Play pool on 300 country, territory and state outlines. Clear the colours, pot the 8, and challenge a friend with the replay."
+    />
+    <meta property="og:title" content="Pocket Atlas" />
+    <meta
+      property="og:description"
+      content="The border is the cushion. Play pool on 300 different maps."
+    />
+    <meta property="og:type" content="website" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='31' fill='%2307775b'/%3E%3Ccircle cx='32' cy='32' r='20' fill='%23fff1cb'/%3E%3Cpath d='M32 32a6 6 0 100-12a6 6 0 100 12a7 7 0 100 14a7 7 0 100-14' stroke='%23171814' stroke-width='4' fill='none'/%3E%3C/svg%3E"
+    />
+    <title>Pocket Atlas · Pool around the world</title>
+    <style>
+      /* STYLE */
+    </style>
+  </head>
+  <body>
+    <main id="game">
+      <canvas
+        id="felt"
+        tabindex="0"
+        aria-label="Pool table. Drag back anywhere and release to shoot. Use arrow keys to aim and hold Space for power."
+      ></canvas>
+      <div id="zone"></div>
+      <header>
+        <button id="brand" aria-label="Pocket Atlas stats" title="Your record">
+          <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+            <g transform="rotate(-22 24 24)" stroke="currentColor" fill="none" stroke-width="1.75">
+              <circle cx="24" cy="24" r="21.3" />
+              <ellipse cx="24" cy="24" rx="10.4" ry="21.3" />
+              <path d="M3 24h42M6 12q18 7 36 0M6 36q18-7 36 0" />
+              <circle cx="24" cy="24" r="12.7" fill="currentColor" />
+              <g stroke="#181813" stroke-width="2.9">
+                <circle cx="24" cy="20.4" r="3.8" />
+                <ellipse cx="24" cy="27.75" rx="4.6" ry="4.1" />
+              </g>
+            </g>
+          </svg>
+          <span>Pocket Atlas</span>
+        </button>
+        <nav id="modes" aria-label="Game mode">
+          <button id="solo" aria-pressed="true">Solo</button>
+          <button id="daily" aria-pressed="false"><i data-icon="sun"></i>Daily</button>
+          <button id="versus" aria-pressed="false">Versus</button>
+        </nav>
+        <div class="cluster top-actions">
+          <button id="sound" class="icon" aria-label="Mute sound" title="Mute sound">
+            <i data-icon="audio"></i>
+          </button>
+          <button id="settings" class="icon" aria-label="Settings" title="Settings">
+            <i data-icon="settings"></i>
+          </button>
+          <button id="help" class="icon" aria-label="How to play" title="How to play">
+            <i data-icon="help"></i>
+          </button>
+        </div>
+      </header>
+      <section id="where" aria-label="Table">
+        <button id="select" title="Select a table">
+          <span class="kicker"><span id="flag"></span><span id="region">Country</span></span>
+          <span class="place"><span id="name">Italy</span><i data-icon="down"></i></span>
+        </button>
+        <div class="cluster select-actions">
+          <button id="browse" class="subtle"><i data-icon="grid"></i>All tables</button>
+          <button id="random" class="icon" title="Random table" aria-label="Random table">
+            <i data-icon="shuffle"></i>
+          </button>
+        </div>
+      </section>
+      <section id="score" aria-label="Score">
+        <div class="numbers">
+          <span id="primary"
+            ><span id="primaryLabel" class="kicker">Shots</span><strong id="shots">0</strong></span
+          >
+          <span id="secondary"
+            ><span id="secondaryLabel" class="kicker">Best</span><strong id="best">-</strong></span
+          >
+        </div>
+        <div id="tray"></div>
+        <div id="turn" class="kicker"></div>
+      </section>
+      <footer id="controls">
+        <div class="cluster tools">
+          <button id="reset" class="tool" title="Restart (R)" aria-label="Restart">
+            <i data-icon="restart"></i><span>Restart</span>
+          </button>
+          <button id="watch" class="tool" title="Watch shots" aria-label="Replay shots" disabled>
+            <i data-icon="replay"></i><span>Replay</span>
+          </button>
+        </div>
+        <div id="strike">
+          <div id="prompt">Drag back anywhere to shoot</div>
+          <button id="shoot" class="primary">
+            <span id="power"></span><span id="shootLabel">Hold to break</span><kbd>Space</kbd>
+          </button>
+        </div>
+        <div class="cluster tools">
+          <button id="spin" class="tool" title="Set cue spin (S)" aria-label="Set cue spin">
+            <span class="mini-ball"><b id="dot"></b></span><span>Spin</span>
+          </button>
+          <button id="share" class="tool" title="Share table" aria-label="Share table">
+            <i data-icon="share"></i><span>Share</span>
+          </button>
+        </div>
+      </footer>
+      <section id="player" hidden aria-label="Replay controls">
+        <div class="cluster">
+          <button id="previous" class="icon" aria-label="Previous shot">
+            <i data-icon="previous"></i>
+          </button>
+          <button id="play" class="icon" aria-label="Pause"><i data-icon="pause"></i></button>
+          <button id="next" class="icon" aria-label="Next shot"><i data-icon="next"></i></button>
+        </div>
+        <strong id="progress"></strong>
+        <button id="speed" class="subtle">1×</button>
+        <button id="exit" class="subtle">Done</button>
+      </section>
+      <div id="toast" role="status"></div>
+      <div id="announce" class="sr" role="status" aria-live="polite"></div>
+      <noscript>Enable JavaScript to play Pocket Atlas.</noscript>
+    </main>
+    <dialog id="panel" aria-labelledby="panel-title"></dialog>
+    <script>
+      /* GAME */
+    </script>
+  </body>
+</html>
