@@ -1,14 +1,21 @@
 import { closestTarget } from './aim.ts';
 import { houseShot } from './house.ts';
-import { Match, stepSeconds, type Shot } from './physics.ts';
-import { restore, type Tape } from './replay.ts';
+import { Match, quantize, stepSeconds, type Shot } from './physics.ts';
+import { RecordedShot, restore, type Tape } from './replay.ts';
 import { Scene } from './scene.ts';
 import { Sound } from './sound.ts';
 import type { Settings } from './storage.ts';
 import { clamp, dist2, tau, type Point } from './table.ts';
 
 type Pull = { start: Point; pointer: number; initial: number; pulled: boolean };
-type Replay = { original: Match; tape: Tape; paused: boolean; speed: number; done: boolean };
+type Replay = {
+  original: Match;
+  tape: Tape;
+  paused: boolean;
+  speed: number;
+  done: boolean;
+  focus?: { rect: ReturnType<RecordedShot['bounds']>; age: number; out: number };
+};
 type Auto = { shot: Shot; age: number; duration: number; from: number };
 const neutral = (angle: number) => ({ angle, power: 0, side: 0, follow: 0 });
 
@@ -76,7 +83,10 @@ export class Controller {
   }
   resize() {
     const zone = document.getElementById('zone')!;
-    this.scene.fit(this.match.table, zone.getBoundingClientRect(), this.settings.finish);
+    const hud = ['where', 'score'].map((id) =>
+      document.getElementById(id)!.getBoundingClientRect(),
+    );
+    this.scene.fit(this.match.table, zone.getBoundingClientRect(), this.settings.finish, hud);
     this.request();
   }
   setBlocked(blocked: boolean) {
@@ -173,6 +183,16 @@ export class Controller {
     if (!paused) {
       this.clock += step;
       this.frameAdvance(step);
+      const r = this.replay;
+      if (r?.focus) {
+        const f = r.focus;
+        if (r.done) f.out += dt;
+        else f.age += step;
+        const amount =
+          clamp((f.age - 0.14) / 0.63, 0, 1) * (1 - clamp((f.out - 0.12) / 0.58, 0, 1));
+        this.scene.frameAction(f.rect, amount);
+        if (r.done && amount === 0) r.focus = undefined;
+      }
     }
     const m = this.match;
     let pull = this.aim.power;
@@ -198,7 +218,7 @@ export class Controller {
         this.keys.size ||
         this.auto ||
         this.isHouse ||
-        (this.replay && !this.replay.done) ||
+        (this.replay && (!this.replay.done || this.replay.focus)) ||
         (!m.finished && this.fade < 1) ||
         (!this.settings.reduced && this.scene.hasEffects))
     )
@@ -213,6 +233,17 @@ export class Controller {
     this.keys.clear();
     this.onUI();
     this.request();
+  }
+  preview(shot: Shot) {
+    this.aim = { ...shot };
+    this.onUI();
+    this.request();
+  }
+  shootExact(shot: Shot) {
+    if (!this.canStrike) return;
+    this.sound.resume();
+    this.aim = quantize(shot);
+    this.fire();
   }
   charge() {
     if (!this.canStrike || this.charging) return;
@@ -237,12 +268,28 @@ export class Controller {
   }
   watch(tape: Tape) {
     if (!tape.shots.length) return;
-    this.replay = { tape, original: this.match, paused: false, speed: 1, done: false };
+    this.replay = {
+      tape,
+      original: this.replay?.original ?? this.match,
+      paused: false,
+      speed: tape.mode === 'break' ? 0.5 : 1,
+      done: false,
+    };
     this.start(restore(tape, 0)!);
+    this.focusReplay();
+  }
+  private focusReplay() {
+    const r = this.replay;
+    if (!r || r.tape.shots.length !== 1 || this.settings.reduced) return;
+    const t = this.match.table;
+    if (t.height > t.width * 2 || t.width > t.height * 2) {
+      r.focus = { rect: new RecordedShot(r.tape, 0).bounds(), age: 0, out: 0 };
+    }
   }
   leaveReplay() {
     if (!this.replay) return;
     const m = this.replay.original;
+    this.scene.resetZoom();
     this.replay = undefined;
     this.start(m);
   }
@@ -265,6 +312,7 @@ export class Controller {
     if (!game) return;
     r.done = r.paused = false;
     this.start(game);
+    this.focusReplay();
   }
   private controls() {
     const el = this.canvas;

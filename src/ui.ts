@@ -1,7 +1,8 @@
 import { icon } from './icons.ts';
-import { canvas, context, type Finish } from './material.ts';
-import { sphere } from './objects.ts';
+import { canvas, context, type Ctx, type Finish } from './material.ts';
+import { drawBalls, paints, sphere, Spin } from './objects.ts';
 import { ballNumbers, type Match } from './physics.ts';
+import { highlight, RecordedShot } from './replay.ts';
 import { buildTable } from './table-art.ts';
 import { flag, lookup, records, type MapRecord } from './table.ts';
 import type { Book } from './storage.ts';
@@ -27,6 +28,14 @@ export function label(id: string, value: string) {
 }
 export const panel = el<HTMLDialogElement>('panel');
 export const shots = (score: number) => score + ' shot' + (score === 1 ? '' : 's');
+export const winner = (m: Match) =>
+  m.mode === 'house'
+    ? m.winner === 0
+      ? 'You win'
+      : 'House wins'
+    : 'Player ' + (m.winner + 1) + ' wins';
+export const resultText = (match: Match) =>
+  match.mode === 'break' ? match.score + ' / 6' : shots(match.score);
 
 let toastTimer = 0;
 export function toast(message: string, time = 2300) {
@@ -219,8 +228,54 @@ export function atlas(id: string, book: Book, choose: (d: MapRecord) => void) {
   if (matchMedia('(pointer:fine)').matches) q.focus();
 }
 
+function traces(c: Ctx, shot: RecordedShot) {
+  const { table } = shot.before;
+  c.save();
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  for (const [i, b] of shot.before.balls.entries()) {
+    if (b.hole >= 0) continue;
+    const pot = shot.events.find((e) => e.hit.kind === 'pocket' && e.hit.n === b.n);
+    if (b.n && !pot) continue;
+    c.beginPath();
+    c.moveTo(b.x, b.y);
+    for (const frame of shot.frames) {
+      const q = frame[i];
+      if (q.hole >= 0) {
+        const p = table.pockets[q.hole];
+        c.lineTo(p.x, p.y);
+        break;
+      }
+      c.lineTo(q.x, q.y);
+    }
+    c.setLineDash([]);
+    c.lineWidth = table.r * 0.275;
+    c.strokeStyle = '#081d1688';
+    c.stroke();
+    c.strokeStyle = b.n === 8 ? '#edd08c' : paints[b.n];
+    c.globalAlpha = 0.87;
+    c.lineWidth = table.r * 0.155;
+    if (!b.n) c.setLineDash([table.r * 0.31, table.r * 0.43]);
+    c.stroke();
+    c.globalAlpha = 1;
+  }
+  c.restore();
+}
+
+export function potOrder(m: Match) {
+  return m.turns.flatMap((turn) =>
+    turn.pots.filter((n) => n > 0 && (n !== 8 || (!turn.early && !turn.scratch))),
+  );
+}
+
 export function card(match: Match, finish: Finish) {
   const t = match.table;
+  const shot = match.shots.length
+    ? new RecordedShot(
+        { id: t.data.id, mode: match.mode, day: '', shots: match.shots },
+        highlight(match),
+      )
+    : null;
   const cv = canvas(1080, 1350),
     c = context(cv);
   c.fillStyle = '#101c19';
@@ -240,32 +295,55 @@ export function card(match: Match, finish: Finish) {
   c.fillStyle = '#fff9e7';
   c.font = '580 95px Fraunces';
   c.fillText(t.data.name, 540, 239, 933);
-  const z = Math.min(960 / (t.width + t.r * 6), 762 / (t.height + t.r * 7));
+  const angle = t.height > t.width * 3 ? 0.78 : 0;
+  const cs = Math.cos(angle),
+    sn = Math.sin(angle);
+  const w =
+    2 *
+    Math.max(...t.edge.map((p) => Math.abs((p.x - t.width / 2) * cs - (p.y - t.height / 2) * sn)));
+  const h =
+    2 *
+    Math.max(...t.edge.map((p) => Math.abs((p.y - t.height / 2) * cs + (p.x - t.width / 2) * sn)));
+  const z = Math.min(960 / (w + t.r * 6), 735 / (h + t.r * 7));
   const { pad, scale, image } = buildTable(t, 1.65, finish);
   c.save();
-  c.translate(540, 668);
+  c.translate(540, 637);
+  c.rotate(angle);
   c.scale(z, z);
   c.translate(-t.width / 2, -t.height / 2);
   c.drawImage(image, -pad, -pad, image.width / scale, image.height / scale);
-  for (const b of match.balls) if (b.hole < 0) sphere(c, b.n, b.x, b.y, t.r);
+  if (shot) traces(c, shot);
+  drawBalls(c, shot?.before.balls ?? match.balls, t.pockets, t.r, new Spin());
   c.restore();
+  const order = potOrder(match);
+  for (const [i, n] of order.entries())
+    sphere(c, n, 540 + (i - (order.length - 1) / 2) * 66, 1042, 28);
   c.fillStyle = '#e6c98a';
   c.font = '750 26px Manrope';
   c.letterSpacing = '5px';
   c.fillText(
-    match.finished ? 'TABLE CLEARED' : match.shots.length ? 'CHALLENGE' : 'YOUR BREAK',
+    match.mode === 'break'
+      ? 'ONE SHOT'
+      : match.finished
+        ? match.versus
+          ? 'MATCH OVER'
+          : 'TABLE CLEARED'
+        : match.shots.length
+          ? 'CHALLENGE'
+          : 'YOUR BREAK',
     540,
-    1130,
+    1136,
   );
   c.letterSpacing = '0px';
   c.fillStyle = '#fff9e9';
   c.font = 'italic 620 79px Fraunces';
   const line =
     match.finished && match.versus
-      ? (match.mode === 'house' && match.winner === 1 ? 'House' : 'Player ' + (match.winner + 1)) +
-        ' wins'
+      ? winner(match)
       : match.shots.length
-        ? shots(match.score)
+        ? match.mode === 'break' && match.score === 6
+          ? '6 balls in 1 shot'
+          : resultText(match)
         : 'Can you clear it?';
   c.fillText(line, 540, 1240, 940);
   return cv;

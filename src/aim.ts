@@ -80,7 +80,7 @@ export function closestTarget(match: Match) {
 }
 
 // A ghost-ball cut to an open pocket, ranked by its approach angle and length.
-// Used for the optional aim hint and as the house player's shot planner.
+// Gives the house player a first candidate to compare with bank shots.
 export function lineUp(match: Match): Shot {
   const { table, balls, cue } = match;
   if (!match.shots.length) return { angle: table.startAngle, power: 0.94, side: 0, follow: 0 };

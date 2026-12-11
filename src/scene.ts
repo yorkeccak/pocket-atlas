@@ -55,7 +55,7 @@ function arrow(
   c.restore();
 }
 
-function guides(c: Ctx, m: Match, aim: Shot, extended: boolean, active: boolean) {
+export function guides(c: Ctx, m: Match, aim: Shot, extended: boolean, active: boolean) {
   const t = m.table,
     cue = m.cue;
   const { r } = t;
@@ -120,6 +120,74 @@ function guides(c: Ctx, m: Match, aim: Shot, extended: boolean, active: boolean)
   c.restore();
 }
 
+export class Effects {
+  private dust: Dust[] = [];
+  private flashes: Flash[] = [];
+  private rng = randomStream(81217);
+  get active() {
+    return this.flashes.length > 0 || this.dust.length > 0;
+  }
+  reset() {
+    this.flashes.length = 0;
+    this.dust.length = 0;
+    this.rng = randomStream(81217);
+  }
+  impact(hit: Impact, time: number, r: number) {
+    if (hit.kind === 'pocket' || hit.kind === 'strike' || hit.speed > 550)
+      this.flashes.push({ hit, at: time });
+    if (hit.kind !== 'pocket' && hit.kind !== 'strike') return;
+    const pocket = hit.kind === 'pocket';
+    for (let i = 0; i < (pocket ? 13 : 16); i++) {
+      const a = this.rng() * tau;
+      const spread = (pocket ? 2.05 : 1.04) * r;
+      const speed = r * (1 + this.rng() * 4.6);
+      this.dust.push({
+        at: time,
+        life: 0.18 + this.rng() * 0.41,
+        rgb: pocket ? '#ffdc88' : '#a4e3ff',
+        x: hit.x + Math.cos(a) * spread,
+        y: hit.y + Math.sin(a) * spread,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        size: r * (this.rng() * 0.061 + 0.021),
+      });
+    }
+  }
+  draw(c: Ctx, time: number, table: Table) {
+    const r = table.r;
+    this.dust = this.dust.filter((item) => time - item.at < item.life);
+    this.flashes = this.flashes.filter(
+      (item) => time - item.at < (item.hit.kind === 'pocket' ? 0.42 : 0.18),
+    );
+    c.save();
+    for (const f of this.flashes) {
+      const { x, y, kind, n, other } = f.hit;
+      const t = time - f.at;
+      if (kind === 'pocket') {
+        const p = table.pockets[other];
+        c.globalAlpha = (1 - t / 0.42) * 0.85;
+        c.strokeStyle = n === 0 ? '#ffe0b3' : '#fadc88';
+        c.lineWidth = r * 0.085;
+        circle(c, p.x, p.y, r * (2.08 + 1.3 * t));
+        c.stroke();
+      } else if (kind === 'ball' || kind === 'cushion') {
+        c.globalAlpha = 0.27 * (1 - t / 0.18);
+        c.strokeStyle = kind === 'ball' ? '#ffffff' : paints[n];
+        c.lineWidth = r * 0.07;
+        circle(c, x, y, r * (1 + t * 3.3));
+        c.stroke();
+      }
+    }
+    for (const d of this.dust) {
+      const t = time - d.at,
+        k = t / d.life;
+      c.globalAlpha = 0.94 * (1 - k);
+      fillCircle(c, d.x + d.vx * t, d.y + d.vy * t + 35 * t * t, d.size * (1 - 0.3 * k), d.rgb);
+    }
+    c.restore();
+  }
+}
+
 export class Scene {
   private el: HTMLCanvasElement;
   private context: Ctx;
@@ -131,9 +199,7 @@ export class Scene {
   private width = 1;
   private height = 1;
   private deskImage?: HTMLCanvasElement;
-  private dust: Dust[] = [];
-  private flashes: Flash[] = [];
-  private rng = randomStream(81217);
+  private effects = new Effects();
   private spin = new Spin();
   private base = 1;
   private centre = { x: 0, y: 0 };
@@ -143,6 +209,8 @@ export class Scene {
   private zoom = 1;
   private pan = { x: 0, y: 0 };
   private space = { width: 0, height: 0 };
+  private safe = { top: 0, bottom: 0 };
+  private overlays: DOMRect[] = [];
   constructor(el: HTMLCanvasElement) {
     this.el = el;
     this.context = context(el);
@@ -157,9 +225,9 @@ export class Scene {
     return !!this.angle;
   }
   get hasEffects() {
-    return this.flashes.length > 0 || this.dust.length > 0;
+    return this.effects.active;
   }
-  fit(t: Table, zone: DOMRect, finish: Finish) {
+  fit(t: Table, zone: DOMRect, finish: Finish, hud: DOMRect[]) {
     const bounds = this.el.getBoundingClientRect();
     const w = Math.max(1, Math.round(bounds.width)),
       h = Math.max(1, Math.round(bounds.height));
@@ -187,11 +255,15 @@ export class Scene {
     const fullY = (this.angle ? t.width : t.height) + 6.4 * t.r;
     this.base = Math.min(zone.width / fullX, zone.height / fullY);
     this.space = { width: zone.width, height: zone.height };
+    this.safe = { top: zone.top - bounds.top, bottom: zone.bottom - bounds.top };
+    this.overlays = hud
+      .filter((rect) => rect.bottom > zone.top)
+      .map((rect) => new DOMRect(rect.x - bounds.x, rect.y - bounds.y, rect.width, rect.height));
     this.centre = {
       x: zone.left - bounds.left + zone.width / 2,
       y: zone.top - bounds.top + zone.height / 2 - this.base * t.r * 0.27,
     };
-    const target = clamp(this.base * ratio * 1.28, 1, 2.25);
+    const target = clamp(this.base * ratio * (t.height > t.width * 2.6 ? 1.98 : 1.28), 1, 2.25);
     if (changed || !this.art || this.finish !== finish || target > this.art.scale + 0.18) {
       this.art = buildTable(t, target, finish);
       this.finish = finish;
@@ -265,6 +337,35 @@ export class Scene {
     this.zoom = 1;
     this.pan = { x: 0, y: 0 };
   }
+  frameAction(rect: Point & { width: number; height: number }, amount: number) {
+    const t = this.table;
+    if (!t) return;
+    const w = (this.angle ? rect.height : rect.width) + t.r * 9;
+    const h = (this.angle ? rect.width : rect.height) + t.r * 9;
+    const target = clamp(
+      Math.min(this.space.width / w, this.space.height / h) / this.base,
+      1,
+      2.65,
+    );
+    if (target < 1.27) return;
+    const x = t.width * 0.5 - rect.x,
+      y = t.height * 0.5 - rect.y;
+    const value = amount * amount * (3 - 2 * amount);
+    const zoom = lerp(1, target, value);
+    const px = (this.angle ? -y : x) * this.base * target * value;
+    const py = (this.angle ? x : y) * this.base * target * value;
+    if (this.zoom === zoom && (value === 1 || value === 0)) return;
+    this.zoom = zoom;
+    this.pan = { x: px, y: py };
+    this.locate();
+    const freeX =
+      (this.space.width - ((this.angle ? t.height : t.width) + t.r * 6) * this.scale) * 0.5;
+    const freeY =
+      (this.space.height - ((this.angle ? t.width : t.height) + t.r * 6) * this.scale) * 0.5;
+    if (freeX > 0) this.offset.x += clamp(px, -freeX, freeX);
+    if (freeY > 0) this.offset.y += clamp(py, -freeY, freeY);
+    this.bake();
+  }
   magnify(factor: number, focus: Point, delta?: Point) {
     const z = clamp(factor, 1, 3.2);
     const a = z / this.zoom;
@@ -276,60 +377,46 @@ export class Scene {
   }
   reset() {
     this.spin.reset();
-    this.dust.length = 0;
-    this.flashes.length = 0;
+    this.effects.reset();
   }
   impact(hit: Impact, time: number) {
-    if (hit.kind === 'pocket' || hit.kind === 'strike' || hit.speed > 550)
-      this.flashes.push({ hit, at: time });
-    if (hit.kind !== 'pocket' && hit.kind !== 'strike') return;
-    const pocket = hit.kind === 'pocket';
-    for (let i = 0; i < (pocket ? 13 : 16); i++) {
-      const a = this.rng() * tau,
-        r = this.table!.r;
-      const spread = (pocket ? 2.05 : 1.04) * r;
-      const speed = r * (1 + this.rng() * 4.6);
-      this.dust.push({
-        at: time,
-        life: 0.18 + this.rng() * 0.41,
-        rgb: pocket ? '#ffdc88' : '#a4e3ff',
-        x: hit.x + Math.cos(a) * spread,
-        y: hit.y + Math.sin(a) * spread,
-        vx: Math.cos(a) * speed,
-        vy: Math.sin(a) * speed,
-        size: r * (this.rng() * 0.061 + 0.021),
-      });
-    }
+    this.effects.impact(hit, time, this.table!.r);
   }
-  private effects(c: Ctx, time: number, r: number) {
-    this.dust = this.dust.filter((item) => time - item.at < item.life);
-    this.flashes = this.flashes.filter(
-      (item) => time - item.at < (item.hit.kind === 'pocket' ? 0.42 : 0.18),
-    );
+  private softenCue(c: Ctx) {
+    const image = this.layout!;
+    const r = this.ratio;
     c.save();
-    for (const f of this.flashes) {
-      const { x, y, kind, n, other } = f.hit;
-      const t = time - f.at;
-      if (kind === 'pocket') {
-        const p = this.table!.pockets[other];
-        c.globalAlpha = (1 - t / 0.42) * 0.85;
-        c.strokeStyle = n === 0 ? '#ffe0b3' : '#fadc88';
-        c.lineWidth = r * 0.085;
-        circle(c, p.x, p.y, r * (2.08 + 1.3 * t));
-        c.stroke();
-      } else if (kind === 'ball' || kind === 'cushion') {
-        c.globalAlpha = 0.27 * (1 - t / 0.18);
-        c.strokeStyle = kind === 'ball' ? '#ffffff' : paints[n];
-        c.lineWidth = r * 0.07;
-        circle(c, x, y, r * (1 + t * 3.3));
-        c.stroke();
-      }
+    c.resetTransform();
+    const strip = (start: number, end: number, opacity: number) => {
+      const y = clamp(Math.round(start * r), 0, image.height);
+      const height = clamp(Math.round(end * r), 0, image.height) - y;
+      if (height <= 0) return;
+      c.globalAlpha = opacity;
+      c.drawImage(image, 0, y, image.width, height, 0, y, image.width, height);
+    };
+    const { top, bottom } = this.safe;
+    const band = 26;
+    strip(0, top - band, 1);
+    strip(bottom + band, this.height, 1);
+    for (let i = 0; i < 12; i++) {
+      const d = (i * band) / 12,
+        next = ((i + 1) * band) / 12;
+      const opacity = (i + 0.5) / 12;
+      strip(top - next, top - d, opacity);
+      strip(bottom + d, bottom + next, opacity);
     }
-    for (const d of this.dust) {
-      const t = time - d.at,
-        k = t / d.life;
-      c.globalAlpha = 0.94 * (1 - k);
-      fillCircle(c, d.x + d.vx * t, d.y + d.vy * t + 35 * t * t, d.size * (1 - 0.3 * k), d.rgb);
+    // The desktop score and map name sit beside the play area. Fade the
+    // cue under them while leaving the wood grain continuous at their edges.
+    c.globalAlpha = 0.33;
+    for (const rect of this.overlays) {
+      for (let i = 0; i < 8; i++) {
+        const pad = 3 + i * 3;
+        const x = Math.round((rect.left - pad) * r),
+          y = Math.round((rect.top - pad) * r);
+        const w = Math.round((rect.width + 2 * pad) * r),
+          h = Math.round((rect.height + 2 * pad) * r);
+        c.drawImage(image, x, y, w, h, x, y, w, h);
+      }
     }
     c.restore();
   }
@@ -347,8 +434,9 @@ export class Scene {
       guides(c, m, aim, guide, charging);
       cueStick(c, m.cue, t.r, aim.angle, lerp(1.71, 5.74, pull));
       c.restore();
+      this.softenCue(c);
     }
-    if (motion) this.effects(c, now, t.r);
+    if (motion) this.effects.draw(c, now, t);
     for (const b of m.balls) this.spin.advance(b, t.r);
     drawBalls(c, m.balls, t.pockets, t.r, this.spin);
     c.resetTransform();

@@ -4,33 +4,39 @@ import { clamp, randomStream } from './table.ts';
 // Short, velocity-sensitive resonators with filtered noise for the attack.
 // Routing is shared by live playback and locally recorded replays.
 export class Sound {
-  private ctx?: AudioContext;
+  private ctx?: BaseAudioContext;
+  private time?: number;
   private master?: GainNode;
   private buffer?: AudioBuffer;
   private last = new Map<string, number>();
   enabled = true;
+  constructor(ctx?: OfflineAudioContext) {
+    if (ctx) this.connect(ctx);
+  }
+  private connect(ctx: BaseAudioContext) {
+    this.ctx = ctx;
+    this.master = ctx.createGain();
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -12;
+    comp.ratio.value = 4;
+    comp.attack.value = 0.001;
+    comp.release.value = 0.07;
+    this.master.connect(comp);
+    comp.connect(ctx.destination);
+    const buf = (this.buffer = ctx.createBuffer(
+      1,
+      Math.floor(ctx.sampleRate * 0.46),
+      ctx.sampleRate,
+    ));
+    const channel = buf.getChannelData(0);
+    const random = randomStream(94269);
+    for (let i = 0; i < channel.length; i++) channel[i] = random() * 2 - 1;
+  }
   resume() {
     if (!this.enabled || !window.AudioContext) return;
-    if (!this.ctx) {
-      const ctx = (this.ctx = new AudioContext({ latencyHint: 'interactive' }));
-      this.master = ctx.createGain();
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -12;
-      comp.ratio.value = 4;
-      comp.attack.value = 0.001;
-      comp.release.value = 0.07;
-      this.master.connect(comp);
-      comp.connect(ctx.destination);
-      const buf = (this.buffer = ctx.createBuffer(
-        1,
-        Math.floor(ctx.sampleRate * 0.46),
-        ctx.sampleRate,
-      ));
-      const channel = buf.getChannelData(0);
-      const random = randomStream(94269);
-      for (let i = 0; i < channel.length; i++) channel[i] = random() * 2 - 1;
-    }
-    if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {});
+    if (!this.ctx) this.connect(new AudioContext({ latencyHint: 'interactive' }));
+    if (this.ctx instanceof AudioContext && this.ctx.state === 'suspended')
+      void this.ctx.resume().catch(() => {});
   }
   set(on: boolean) {
     this.enabled = on;
@@ -49,7 +55,7 @@ export class Sound {
   ) {
     const ctx = this.ctx;
     if (!ctx || !this.master || !this.enabled || ctx.state === 'closed') return;
-    const at = ctx.currentTime + when;
+    const at = (this.time ?? ctx.currentTime) + when;
     const amp = ctx.createGain();
     amp.gain.setValueAtTime(0.0001, at);
     amp.gain.exponentialRampToValueAtTime(Math.max(0.0001, volume), at + 0.0015);
@@ -80,9 +86,10 @@ export class Sound {
       osc.stop(at + decay + 0.01);
     }
   }
-  impact(hit: Impact, width: number) {
+  impact(hit: Impact, width: number, at?: number) {
     if (!this.enabled || !this.ctx) return;
-    const now = this.ctx.currentTime;
+    this.time = at;
+    const now = at ?? this.ctx.currentTime;
     const key = hit.kind;
     if ((key === 'ball' || key === 'cushion') && now - (this.last.get(key) ?? -1) < 0.012) return;
     this.last.set(key, now);
@@ -112,13 +119,15 @@ export class Sound {
       this.voice(1820, 1010, 0.054, 0.085 * k, p);
     }
   }
-  finish() {
+  finish(at?: number) {
+    this.time = at;
     [293.66, 369.99, 440, 554.37, 659.26, 880].forEach((v, i) => {
       this.voice(v, v * 0.998, 0.62, 0.077, (i - 2) * 0.16, 0.12 + i * 0.094);
       this.voice(v * 2, v * 2, 0.17, 0.024, 0, 0.12 + i * 0.094);
     });
   }
   tick() {
+    this.time = undefined;
     this.voice(997, 811, 0.037, 0.017, 0);
   }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { cast } from '../src/aim.ts';
 import { Match, type Shot } from '../src/physics.ts';
-import { pack, restore, tokenFor, unpack } from '../src/replay.ts';
+import { pack, RecordedShot, restore, tokenFor, unpack } from '../src/replay.ts';
 import { Table, dailyTable, dist2, lookup, records } from '../src/table.ts';
 
 function play(m: Match, shot: Shot) {
@@ -74,6 +74,28 @@ test('the published Chile break clears all colours before the 8 on one stroke', 
   assert.equal(game.colorsLeft, 0);
 });
 
+// Solo counts strokes, so it cannot catch one-shot points being awarded for
+// an early 8 or lost after the cue is respotted. Use real saved breaks.
+test('one shot ends on the break and scores the pots even with a scratch', () => {
+  const fouled = unpack('p1.CL.4..wgX2ZGQ.1p8q1h9')!;
+  const game = restore(fouled)!;
+  assert.ok(game.finished && game.lastTurn?.early && game.lastTurn.scratch);
+  assert.equal(game.score, 2);
+  assert.ok(!game.strike(fouled.shots[0]));
+  const dry = new Match(game.table, 'break');
+  const p = game.table.pockets[2];
+  play(dry, {
+    angle: Math.atan2(p.y - dry.cue.y, p.x - dry.cue.x),
+    power: 0.55,
+    side: 0,
+    follow: 0,
+  });
+  assert.ok(dry.finished && dry.lastTurn?.scratch);
+  assert.equal(dry.score, 0);
+  const clean = restore(unpack('p1.CL.4..wZP2ZGQ.lcy5gg')!)!;
+  assert.equal(clean.score, 6);
+});
+
 // The one-shot fixture cannot reveal drift across turns with side and draw.
 // Encode a game played through the ordinary strike API and independently seek it.
 test('replaying spin and follow recovers the same lies on a later turn', () => {
@@ -83,6 +105,28 @@ test('replaying spin and follow recovers the same lies on a later turn', () => {
   const other = restore(unpack(tokenFor(g, ''))!)!;
   assert.deepEqual(other.balls, g.balls);
   assert.deepEqual(other.turns, g.turns);
+});
+
+// Playback tests cover only settled positions. A clip of the second shot
+// must start on the previous leave, keep the complete motion and finish
+// where ordinary play ends, without needing a renderer or a recording hook.
+test('a single-shot export includes the actual path between turns', () => {
+  const tape = unpack('p1.US.0.._g3yZGRtmt9kZOIbz2Rk8iK6ZGQ.h5avbp')!;
+  const clip = new RecordedShot(tape, 1);
+  const before = restore(tape, 1)!,
+    after = restore(tape, 2)!;
+  assert.deepEqual(clip.before.balls, before.balls);
+  assert.deepEqual(clip.frames.at(-1), after.balls);
+  assert.deepEqual(
+    clip.events.filter((e) => e.hit.kind === 'pocket').map((e) => e.hit.n),
+    after.lastTurn!.pots,
+  );
+  const box = clip.bounds();
+  for (const { hit } of clip.events.filter((e) => e.hit.kind === 'pocket')) {
+    const pocket = before.table.pockets[hit.other];
+    assert.ok(Math.abs(pocket.x - box.x) <= box.width / 2 + 1e-6);
+    assert.ok(Math.abs(pocket.y - box.y) <= box.height / 2 + 1e-6);
+  }
 });
 
 // A valid recording is different from a forged continuation or truncated

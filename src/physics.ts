@@ -2,7 +2,7 @@ import { clamp, dist2, Table, tau, type Point } from './table.ts';
 
 export const stepSeconds = 1 / 240;
 export const ballNumbers = [0, 1, 2, 3, 4, 5, 8];
-export type Mode = 'solo' | 'daily' | 'local' | 'house';
+export type Mode = 'solo' | 'daily' | 'local' | 'house' | 'break';
 export type Shot = { angle: number; power: number; side: number; follow: number };
 export type Ball = Point & {
   n: number;
@@ -78,6 +78,11 @@ export class Match {
     return this.balls[0];
   }
   get score() {
+    if (this.mode === 'break') {
+      const legalBlack =
+        this.colorsLeft === 0 && this.balls[6].hole >= 0 && !this.early && this.cue.hole < 0;
+      return Math.max(0, 5 - this.colorsLeft + Number(legalBlack) - Number(this.pots.includes(0)));
+    }
     return this.shots.length + this.penalties;
   }
   get lastTurn() {
@@ -301,6 +306,7 @@ export class Match {
       if (this.versus && (scratch || !color)) this.player = 1 - player;
       if (scratch) this.respot(this.cue);
     }
+    if (this.mode === 'break') this.finished = true;
     this.turns.push({
       player,
       pots: this.pots,

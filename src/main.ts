@@ -1,9 +1,11 @@
 import { Controller } from './controller.ts';
+import { canRecord, recordClip } from './film.ts';
 import { icon, mountIcons } from './icons.ts';
 import { finishes, type Finish } from './material.ts';
 import { Match, type Mode } from './physics.ts';
-import { restore, tokenFor, unpack, type Tape } from './replay.ts';
+import { highlight, restore, tokenFor, unpack, type Tape } from './replay.ts';
 import { openBook, save, streak } from './storage.ts';
+import { tune } from './tuner.ts';
 import { dailyTable, dateKey, flag, lookup, records, Table, type MapRecord } from './table.ts';
 import {
   action,
@@ -14,13 +16,16 @@ import {
   hideToast,
   label,
   panel,
+  potOrder,
   press,
+  resultText,
   setupTray,
   sheet,
   shots,
   text,
   toast,
   updateTray,
+  winner,
 } from './ui.ts';
 
 mountIcons();
@@ -40,11 +45,13 @@ let recordBroken = false;
 let resultTimer = 0;
 let charging = false;
 let viewedChallenge: Tape | undefined;
+let capture: AbortController | undefined;
 
 function player(m: Match, index = m.player) {
   return m.mode === 'house' ? (index === 0 ? 'You' : 'House') : 'Player ' + (index + 1);
 }
 function title(m: Match) {
+  if (m.mode === 'break') return 'One shot';
   if (m.mode === 'daily') return 'Daily · ' + day.slice(5).replace('-', ' / ');
   if (m.mode === 'local') return 'Local versus';
   if (m.mode === 'house') return 'Versus house';
@@ -52,6 +59,7 @@ function title(m: Match) {
 }
 function controls() {
   const m = g.match;
+  if (g.active) hideToast();
   const place = m.table.data;
   const r = g.replay;
   text('name', place.name);
@@ -60,13 +68,14 @@ function controls() {
   el('where').className = place.name.length > 19 ? 'long' : place.name.length > 11 ? 'medium' : '';
   label('select', place.name + ' · Change table');
   press('solo', m.mode === 'solo');
+  press('one', m.mode === 'break');
   press('daily', m.mode === 'daily');
   press('versus', m.versus);
   button('sound').innerHTML = icon(prefs.audio ? 'audio' : 'muted');
   label('sound', prefs.audio ? 'Mute sound' : 'Enable sound');
   updateTray(m);
   const target = !r && challenge?.match.finished && !m.versus;
-  text('primaryLabel', m.versus ? 'Turn' : 'Shots');
+  text('primaryLabel', m.versus ? 'Turn' : m.mode === 'break' ? 'Points' : 'Shots');
   text('secondaryLabel', m.versus ? 'Shots' : target ? 'Target' : 'Best');
   text('shots', m.versus ? (m.finished ? m.winner + 1 : m.player + 1) : m.score);
   text(
@@ -75,7 +84,11 @@ function controls() {
       ? m.shots.length
       : target
         ? challenge!.match.score
-        : ((m.mode === 'daily' ? book.daily[day] : book.best[place.id]) ?? '–'),
+        : ((m.mode === 'daily'
+            ? book.daily[day]
+            : m.mode === 'break'
+              ? book.breaks[place.id]
+              : book.best[place.id]) ?? '–'),
   );
   text(
     'turn',
@@ -90,7 +103,9 @@ function controls() {
   dot.style.top = 50 - g.aim.follow * 36 + '%';
   el('controls').hidden = !!r;
   el('player').hidden = !r;
-  button('watch').disabled = g.active || !m.shots.length || g.isHouse;
+  button('watch').disabled = g.active || g.isHouse;
+  button('watch').querySelector('span')!.textContent = m.shots.length ? 'Replay' : 'Tricks';
+  label('watch', m.shots.length ? 'Replay shots' : 'Trick shot challenges');
   button('spin').disabled = g.active || g.isHouse || m.finished;
   button('share').disabled = g.active || g.isHouse;
   label('share', m.shots.length ? 'Share replay' : 'Share table');
@@ -118,13 +133,17 @@ function restingText() {
   if (m.versus) instruction = player(m) + (m.mode === 'house' ? '' : ' to shoot');
   if (m.finished)
     instruction = m.versus ? player(m, m.winner) + ' won' : m.table.data.name + ' cleared';
+  if (m.mode === 'break')
+    instruction = m.finished ? resultText(m) + ' points' : 'One break. Pot as many as you can.';
   if (g.isHouse) instruction = 'House is lining up a shot';
   if (g.active)
     instruction = m.versus
       ? player(m) + ' · ' + shots(m.shots.length)
-      : m.colorsLeft
-        ? m.colorsLeft + ' colours left'
-        : '8 ball next';
+      : m.mode === 'break'
+        ? m.score + ' / 6 points'
+        : m.colorsLeft
+          ? m.colorsLeft + (m.colorsLeft === 1 ? ' colour left' : ' colours left')
+          : '8 ball next';
   text('prompt', instruction);
   text(
     'shootLabel',
@@ -152,6 +171,7 @@ function close() {
   g.canvas.focus({ preventScroll: true });
 }
 function open(title: string, body: string, style = '') {
+  capture?.abort();
   clearTimeout(resultTimer);
   g.setBlocked(true);
   sheet(title, body, style);
@@ -159,13 +179,13 @@ function open(title: string, body: string, style = '') {
 function remember() {
   if (g.replay || g.match.moving) return;
   const code = tokenFor(g.match, day);
-  if (code.length < 3500) {
+  if (g.match.shots.length <= 500 && code.length <= 3500) {
     if (g.match.finished) {
       book.last = code;
       book.rack = '';
     } else book.rack = code;
-    save(book);
-  }
+  } else book.rack = '';
+  save(book);
 }
 function settled(m: Match) {
   const turn = m.lastTurn!;
@@ -176,31 +196,41 @@ function settled(m: Match) {
   if (turn.early)
     notice = m.shots.length === 1 ? '8 on the break. Spotted again.' : 'Early 8 · +2 shots';
   if (turn.scratch)
-    notice = m.versus
-      ? 'Scratch · ' + player(m) + ' to shoot'
-      : turn.early && m.shots.length > 1
-        ? 'Scratch and early 8 · +3'
-        : 'Scratch · +1 shot';
+    notice =
+      m.mode === 'break'
+        ? 'Scratch · One point off'
+        : m.versus
+          ? 'Scratch · ' + player(m) + ' to shoot'
+          : turn.early && m.shots.length > 1
+            ? 'Scratch and early 8 · +3'
+            : 'Scratch · +1 shot';
   if (!notice && colours > 1)
     notice = ['', '', 'Double pot', 'Triple pot', 'Four in one', 'All five colours'][colours];
-  if (!notice && colours === 1 && m.colorsLeft === 0) notice = 'Just the 8 left';
+  if (!notice && !m.finished && colours === 1 && m.colorsLeft === 0) notice = 'Just the 8 left';
+  if (m.versus && m.finished) notice = winner(m);
   if (m.versus && !m.finished && !notice)
     notice = player(m) + (m.mode === 'house' ? '' : ' to shoot');
   if (!m.finished && notice) toast(notice);
   text(
     'announce',
-    shots(m.score) + '. ' + notice + ' ' + (m.colorsLeft ? m.colorsLeft + ' colours left.' : ''),
+    resultText(m) + '. ' + notice + ' ' + (m.colorsLeft ? m.colorsLeft + ' colours left.' : ''),
   );
   if (m.finished) {
     book.games++;
     const id = m.table.data.id;
-    if (!m.versus) {
+    if (m.mode === 'break') {
+      lastBest = book.breaks[id] ?? 0;
+      recordBroken = m.score > lastBest;
+      book.breaks[id] = Math.max(m.score, lastBest);
+      if (m.score === 6) book.best[id] = 1;
+    } else if (!m.versus) {
       lastBest = m.mode === 'daily' ? book.daily[day] : book.best[id];
       recordBroken = !lastBest || m.score < lastBest;
       if (!book.best[id] || m.score < book.best[id]) book.best[id] = m.score;
       if (m.mode === 'daily' && recordBroken) book.daily[day] = m.score;
     } else if (m.mode === 'house' && m.winner === 0) book.wins++;
-    if (m.mode !== 'house' || m.winner === 0) g.sound.finish();
+    if ((m.mode !== 'house' || m.winner === 0) && (m.mode !== 'break' || m.score >= 3))
+      g.sound.finish();
     resultTimer = window.setTimeout(() => {
       if (!panel.open && m === g.match) results();
     }, 590);
@@ -221,7 +251,7 @@ function start(d: MapRecord, mode: Mode, when = dateKey(), newChallenge?: typeof
 }
 function requestChange(next: () => void) {
   const current = g.replay?.original ?? g.match;
-  if (!current.finished && (current.shots.length || g.active)) {
+  if (!current.finished && (current.shots.length || (!g.replay && g.active))) {
     open(
       'Leave this rack?',
       `<div class="stack"><p>Your current shots will be lost. Finished rounds and personal bests stay saved.</p>
@@ -233,7 +263,7 @@ function requestChange(next: () => void) {
 }
 function select(d: MapRecord) {
   const m = g.replay?.original ?? g.match;
-  requestChange(() => start(d, m.versus ? m.mode : 'solo'));
+  requestChange(() => start(d, m.mode === 'daily' ? 'solo' : m.mode));
 }
 function browse() {
   clearTimeout(resultTimer);
@@ -266,24 +296,29 @@ function versus() {
 function stats() {
   const count = Object.keys(book.best).length;
   const total = Object.values(book.best).reduce((a, b) => a + b, 0);
+  const days = streak(book);
+  const perfect = Object.values(book.breaks).filter((n) => n === 6).length;
   open(
     'Your atlas',
     `<div class="stack"><div class="center"><span class="kicker" style="justify-content:center">Tables cleared</span><div class="big">${count} / 300</div></div>
-    <div><div class="row"><span>Daily streak</span><strong>${streak(book)} days</strong></div>
-    <div class="row"><span>Best scores averaged</span><strong>${count ? (total / count).toFixed(1) + ' shots' : '–'}</strong></div>
+    <div><div class="row"><span>Daily streak</span><strong>${days} ${days === 1 ? 'day' : 'days'}</strong></div>
+    <div class="row"><span>Average personal best</span><strong>${count ? (total / count).toFixed(1) + ' shots' : '–'}</strong></div>
+    <div class="row"><span>Perfect breaks</span><strong>${perfect}</strong></div>
+    <div class="row"><span>Rounds finished</span><strong>${book.games}</strong></div>
     <div class="row"><span>Most colours in one shot</span><strong>${book.longest}</strong></div>
     <div class="row"><span>Wins against the house</span><strong>${book.wins}</strong></div></div>
     <button id="pick" class="primary">Browse tables</button>
     ${book.last ? '<button id="lastReplay" class="secondary">Watch last finish</button>' : ''}
     <button class="more" id="import">Open a replay code</button>
-    <p class="muted center">Saved in this browser.</p></div>`,
+    <p class="muted center">${save(book) ? 'Saved in this browser.' : 'Scores will last until this tab closes.'}</p></div>`,
   );
   action('pick', browse);
   action('import', importCode);
   if (book.last)
     action('lastReplay', () => {
       const tape = unpack(book.last);
-      if (tape) watch(tape);
+      if (tape && restore(tape)?.finished) watch(tape);
+      else toast('This replay is unavailable.');
     });
 }
 function help() {
@@ -291,9 +326,10 @@ function help() {
     'How to play',
     `<div class="stack"><p><strong>The border is the cushion.</strong> Pot the five colours in any order, then the 8. A lower score is better.</p>
     <p><strong>Drag back anywhere</strong> and release to strike. Drag further for more power. Return to where you started to cancel.</p>
-    <p><strong>For precision,</strong> tap a point to aim. Hold the gold button to build power, then release. Use Spin for draw, follow or side spin.</p>
+    <p><strong>For precision,</strong> tap a point to aim. Hold the gold button to build power, then release. Open Spin for draw, follow or side spin. Fine tune lets you set power and aim by degrees clockwise from north.</p>
     <p><strong>Solo & Daily.</strong> A scratch adds one shot. An early 8 costs two shots and goes back on the table. On the break, it goes back for free. A scratch on the winning shot brings the 8 back.</p>
     <p><strong>Versus.</strong> Pot a colour and keep shooting. Miss or scratch and pass the turn. An early 8 after the break or a scratch with the winning 8 loses the game.</p>
+    <p><strong>One shot.</strong> Score one point per colour on the break. The 8 only counts if it drops last. A scratch costs one point, with a minimum score of zero.</p>
     <p><strong>Daily.</strong> Everyone gets the same table at midnight UTC. Your lowest score counts.</p>
     <p class="muted">Pinch or scroll to zoom. Double-click to reset. Use ← and → to aim, Shift for precision, Space to strike and Esc to cancel. R restarts, S sets spin and / opens the atlas.</p>
     <button class="primary" id="got">Back to the table</button></div>`,
@@ -352,7 +388,8 @@ function spin() {
     `<div class="stack center"><p>Hit above centre for follow, below for draw. Side spin changes the angle off a cushion.</p>
     <button id="english" aria-label="Cue ball. Drag to set spin, or use arrow keys."><b id="reticle"></b></button>
     <p id="spinText"></p>
-    <div class="inline"><button id="centre" class="secondary">Centre</button><button id="set" class="primary">Set spin</button></div></div>`,
+    <div class="inline"><button id="centre" class="secondary">Centre</button><button id="set" class="primary">Set spin</button></div>
+    <button class="more" id="fine">Fine tune aim and power</button></div>`,
   );
   const ball = button('english');
   function display() {
@@ -394,6 +431,7 @@ function spin() {
     x = y = 0;
     display();
   });
+  action('fine', () => tune(g, { ...g.aim, side: x, follow: y }));
   action('set', () => {
     close();
     g.aim.side = x;
@@ -425,15 +463,49 @@ function mine(): Tape {
   const m = g.match;
   return { id: m.table.data.id, day, mode: m.mode, shots: [...m.shots] };
 }
+function trickShots() {
+  const codes = [
+    'p1.CL.0..wZP2ZGQ.1d8ib04',
+    'p1.IT.0..H7HshoE.13hj805',
+    'p1.US.0.._g3yZGQ.jf70e6',
+    'p1.GB.0..JEnvZGQ.zooryk',
+    'p1.VN.0..2a_8JGs.1gwwpz8',
+    'p1.US-TX.0..BVjphoY.s6lqm9',
+  ];
+  const tapes = codes.map((code) => ({ ...unpack(code)!, mode: 'break' as const }));
+  const saved = tapes.map((t) => restore(t)!);
+  open(
+    'Trick shots',
+    `<div class="stack"><p>Watch a break, then try to match it in one shot.</p>
+    ${saved
+      .map((m, i) => {
+        const d = m.table.data,
+          b = book.breaks[d.id];
+        return (
+          '<button class="menu-option" id="trick' +
+          i +
+          '"><span><strong>' +
+          flag(d.id) +
+          ' ' +
+          d.name +
+          '</strong><small>' +
+          resultText(m) +
+          ' points' +
+          (b !== undefined ? ' · Your best ' + b : '') +
+          '</small></span>' +
+          icon(b >= m.score ? 'tick' : 'replay') +
+          '</button>'
+        );
+      })
+      .join('')}</div>`,
+  );
+  tapes.forEach((t, i) => action('trick' + i, () => watch(t, true)));
+}
 function results() {
   const m = g.match;
   if (!m.finished) return;
   const t = m.table.data;
-  let headline = m.versus
-    ? m.winner === 0 && m.mode === 'house'
-      ? 'You win'
-      : player(m, m.winner) + ' wins'
-    : t.name + ' cleared';
+  let headline = m.versus ? winner(m) : t.name + ' cleared';
   let summary = m.versus
     ? m.lastTurn?.early
       ? 'Early 8'
@@ -445,24 +517,65 @@ function results() {
         ? 'New best · ' + shots(lastBest - m.score) + ' better'
         : 'First clear'
       : 'Best · ' + shots(lastBest);
-  if (!m.versus && challenge?.match.finished) {
+  if (m.mode === 'break') {
+    headline =
+      m.score === 6
+        ? 'Perfect break'
+        : m.lastTurn?.scratch
+          ? 'Scratch'
+          : m.score === 0
+            ? 'Dry break'
+            : recordBroken
+              ? 'New best'
+              : 'One shot';
+    summary = m.lastTurn?.scratch
+      ? 'One point off for the cue ball'
+      : 'Best · ' + book.breaks[t.id] + ' / 6';
+    if (challenge?.match.finished) {
+      const diff = m.score - challenge.match.score;
+      headline = diff > 0 ? 'Challenge beaten' : diff === 0 ? 'Matched it' : 'Try another line';
+      summary = 'Target · ' + resultText(challenge.match);
+    }
+  } else if (!m.versus && challenge?.match.finished) {
     const diff = challenge.match.score - m.score;
     headline = diff === 0 ? 'Dead level' : diff > 0 ? 'Challenge beaten' : shots(-diff) + ' behind';
     summary = 'Their score · ' + shots(challenge.match.score);
   }
-  const winnings = m.mode === 'daily' ? 'Daily · ' + day : m.versus ? t.name : 'Solo';
+  const winnings =
+    m.mode === 'daily' ? 'Daily · ' + day : m.versus || m.mode === 'break' ? t.name : 'Solo';
+  const practice = m.mode === 'break' && m.score < 6;
+  const shareButton =
+    '<button id="challenge" class="' +
+    (practice ? 'secondary' : 'primary') +
+    '">' +
+    icon('share') +
+    (m.versus ? 'Share replay' : practice ? 'Share' : 'Challenge a friend') +
+    '</button>';
+  const replayButton = '<button class="secondary" id="film">' + icon('replay') + 'Replay</button>';
+  const retry =
+    '<button id="again" class="' +
+    (practice ? 'primary' : 'secondary') +
+    '">' +
+    icon('restart') +
+    (m.versus ? 'Rematch' : practice ? 'Try again' : 'Play again') +
+    '</button>';
   open(
     headline,
     `<div class="stack center"><div>
-    <div class="kicker" style="justify-content:center">${winnings}</div><div class="big">${shots(m.score)}</div>
+    <div class="kicker" style="justify-content:center">${winnings}</div><div class="big">${resultText(m)}</div>
     <p class="strong">${summary}</p>
-    ${m.penalties ? '<p>' + shots(m.shots.length) + ' + ' + m.penalties + ' in penalties</p>' : ''}
-    </div><button class="primary" id="challenge">${icon('share')}${m.versus ? 'Share replay' : 'Challenge a friend'}</button>
-    <div class="inline"><button class="secondary" id="again">${icon('restart')}${m.versus ? 'Rematch' : 'Play again'}</button><button class="secondary" id="film">${icon('replay')}Replay</button></div>
+    ${m.mode !== 'break' && m.penalties ? '<p>' + shots(m.shots.length) + ' + ' + m.penalties + ' in penalties</p>' : ''}
+    </div>${practice ? retry + '<button id="refine" class="secondary">' + icon('settings') + 'Fine tune this shot</button>' : shareButton}
+    <div class="inline">${practice ? shareButton : retry}${replayButton}</div>
     <button class="more" id="other">Change table</button></div>`,
   );
   action('challenge', share);
   action('again', () => start(t, m.mode, day, challenge));
+  if (practice)
+    action('refine', () => {
+      start(t, m.mode, day, challenge);
+      tune(g, m.shots[0]);
+    });
   action('film', () => watch(mine()));
   action('other', browse);
 }
@@ -475,11 +588,128 @@ function importCode() {
     <button class="primary" id="load">Open</button></div>`,
   );
   action('load', () => {
-    const raw = el<HTMLTextAreaElement>('code').value.trim().split('#').at(-1)!;
+    const raw = el<HTMLTextAreaElement>('code')
+      .value.trim()
+      .split(/[#\s]+/)
+      .at(-1)!;
     const ok = incoming(raw);
     if (!ok) text('codeMessage', 'That code is incomplete or invalid.');
   });
   el('code').focus();
+}
+function video() {
+  const m = g.match,
+    tape = mine();
+  let index = highlight(m);
+  open(
+    'Save a shot',
+    `<div class="stack center"><p class="strong">${m.table.data.name}</p>
+    <div class="inline"><button class="icon" id="prevClip" aria-label="Previous shot">${icon('previous')}</button>
+    <strong id="clipNumber"></strong><button class="icon" id="nextClip" aria-label="Next shot">${icon('next')}</button></div>
+    <p id="clipDetail"></p>
+    <video id="preview" playsinline controls loop hidden></video>
+    <button class="primary" id="makeClip">${icon('replay')}Make video</button>
+    <p class="muted" role="status" id="clipNote">Made on this device with game sound.</p>
+    <button class="more" id="backShare">Back to sharing</button></div>`,
+  );
+  const run = (capture = new AbortController());
+  const preview = el<HTMLVideoElement>('preview');
+  const make = button('makeClip');
+  let src = '';
+  function clearVideo() {
+    if (src) {
+      preview.pause();
+      preview.removeAttribute('src');
+      preview.load();
+      URL.revokeObjectURL(src);
+      src = '';
+    }
+    preview.hidden = true;
+  }
+  run.signal.addEventListener('abort', clearVideo, { once: true });
+  function selection() {
+    clearVideo();
+    const turn = m.turns[index];
+    const n = turn.pots.filter((b) => b !== 0).length;
+    text('clipNumber', 'Shot ' + (index + 1) + ' of ' + tape.shots.length);
+    text(
+      'clipDetail',
+      (m.versus ? player(m, turn.player) + ' · ' : '') +
+        (n ? n + ' potted' : 'No pots') +
+        (turn.scratch ? ' · Scratch' : turn.early ? ' · Early 8' : ''),
+    );
+    button('prevClip').disabled = index === 0;
+    button('nextClip').disabled = index === tape.shots.length - 1;
+    make.innerHTML = icon('replay') + 'Make video';
+    text('clipNote', 'Made on this device with game sound.');
+  }
+  selection();
+  action('prevClip', () => {
+    index--;
+    selection();
+  });
+  action('nextClip', () => {
+    index++;
+    selection();
+  });
+  action('backShare', share);
+  action('makeClip', async () => {
+    if (src) {
+      const a = document.createElement('a');
+      a.href = src;
+      a.download = make.dataset.file!;
+      a.click();
+      return;
+    }
+    make.disabled = button('prevClip').disabled = button('nextClip').disabled = true;
+    text('makeClip', 'Preparing…');
+    text('clipNote', 'Keep this tab open until the video is ready.');
+    try {
+      const blob = await recordClip(tape, index, prefs.finish, run.signal, (p) => {
+        make.textContent = 'Recording · ' + p + '%';
+      });
+      if (run.signal.aborted) return;
+      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+      src = URL.createObjectURL(blob);
+      preview.src = src;
+      preview.hidden = false;
+      preview.muted = true;
+      void preview.play().catch(() => {});
+      make.dataset.file = 'pocket-atlas-' + tape.id + '-' + (index + 1) + '.' + ext;
+      make.innerHTML = icon('save') + 'Save ' + ext.toUpperCase();
+      text('clipNote', 'Your clip is ready. The preview starts muted.');
+    } catch {
+      if (run.signal.aborted) return;
+      make.textContent = 'Try again';
+      text('clipNote', 'Couldn’t record here. You can still share a replay or scorecard.');
+    } finally {
+      make.disabled = false;
+      if (!run.signal.aborted) {
+        button('prevClip').disabled = index === 0;
+        button('nextClip').disabled = index === tape.shots.length - 1;
+      }
+    }
+  });
+}
+function shareScore(m: Match, code: string) {
+  const place = m.table.data;
+  const mode = m.mode === 'daily' ? 'Daily · ' + day : m.mode === 'break' ? 'One shot' : 'Solo';
+  const result = m.versus ? winner(m) : mode + ' · ' + resultText(m);
+  const order = ['⚪', '🟡', '🔵', '🔴', '🟣', '🟠', '', '', '⚫'];
+  const rack = potOrder(m).map((n) => order[n]);
+  while (rack.length < 6) rack.push('·');
+  return (
+    'Pocket Atlas · ' +
+    place.name +
+    ' ' +
+    flag(place.id) +
+    '\n' +
+    result +
+    '\n' +
+    rack.join('') +
+    '\n' +
+    code
+  );
 }
 function share() {
   const m = g.match;
@@ -487,16 +717,17 @@ function share() {
   const hasShots = m.shots.length > 0;
   const link = location.protocol === 'https:' || location.protocol === 'http:';
   const token = tokenFor(m, day);
-  const tooLong = token.length > 3500;
+  const tooLong = m.shots.length > 500 || token.length > 3500;
   const useURL = link && !tooLong;
   const copy = useURL ? location.origin + location.pathname + '#' + token : token;
   open(
     hasShots ? 'Share this run' : 'Share this table',
-    `<div class="stack"><p><strong>${m.table.data.name}${hasShots ? ' · ' + shots(m.score) : ''}</strong></p>
+    `<div class="stack"><p><strong>${m.table.data.name}${hasShots ? ' · ' + resultText(m) : ''}</strong></p>
     <p>${tooLong ? 'Long game! Save your scorecard below.' : (useURL ? 'Anyone with this link can ' : 'Send this code to someone with the game. They can ') + (hasShots ? 'watch your exact shots or play the same rack.' : 'play this table.')}</p>
     ${!useURL && !tooLong ? '<p class="muted">On an offline copy, open Settings and choose Open a replay code.</p>' : ''}
-    ${tooLong ? '' : '<textarea rows="2" id="code" spellcheck="false" readonly aria-label="Challenge" ></textarea><button class="primary" id="copy">' + icon('copy') + 'Copy ' + (useURL ? 'link' : 'code') + '</button>'}
+    ${tooLong ? '' : '<textarea rows="2" id="code" spellcheck="false" readonly aria-label="Challenge" ></textarea><div class="inline"><button class="primary" id="copy">' + icon('copy') + 'Copy ' + (useURL ? 'link' : 'code') + '</button>' + (m.finished ? '<button class="secondary" id="copyScore">Copy result</button>' : '') + '</div>'}
     <button id="image" class="secondary">${icon('save')}Save scorecard</button>
+    ${hasShots && canRecord() ? '<button id="video" class="secondary">' + icon('replay') + 'Save a shot as video</button>' : ''}
     ${challenge?.tape.shots.length ? '<button id="theirs" class="more">Watch their round</button>' : ''}
     <button class="more" id="import">Open a replay code</button>
     <p class="muted center" role="status" id="codeMessage"></p></div>`,
@@ -505,12 +736,16 @@ function share() {
     const box = el<HTMLTextAreaElement>('code');
     box.value = copy;
     box.onclick = () => box.select();
-    action('copy', async () => {
+    const copyToClipboard = async (id: string, value: string) => {
+      const trigger = button(id);
+      box.value = value;
+      box.rows = id === 'copy' ? 2 : 4;
       let ok = false;
       try {
-        await navigator.clipboard.writeText(copy);
+        await navigator.clipboard.writeText(value);
         ok = true;
       } catch {
+        if (!box.isConnected) return;
         box.focus();
         box.select();
         try {
@@ -519,10 +754,22 @@ function share() {
           /* manual copy */
         }
       }
-      if (ok) button('copy').innerHTML = icon('tick') + 'Copied';
-      else text('codeMessage', 'Select the text above and copy it.');
-    });
+      if (!box.isConnected) return;
+      if (ok) {
+        const old = trigger.innerHTML;
+        trigger.disabled = true;
+        trigger.innerHTML = icon('tick') + 'Copied';
+        window.setTimeout(() => {
+          trigger.innerHTML = old;
+          trigger.disabled = false;
+        }, 1600);
+      } else text('codeMessage', 'Select the text above and copy it.');
+    };
+    action('copy', () => void copyToClipboard('copy', copy));
+    if (m.finished)
+      action('copyScore', () => void copyToClipboard('copyScore', shareScore(m, copy)));
   }
+  if (hasShots && canRecord()) action('video', video);
   action('image', () => {
     const output = card(m, prefs.finish);
     const a = document.createElement('a');
@@ -550,7 +797,11 @@ function incoming(raw: string) {
   }
   const note =
     match.finished && !match.versus
-      ? shots(match.score) + ' to beat'
+      ? resultText(match) +
+        ((match.mode === 'break' && match.score === 6) ||
+        (match.mode !== 'break' && match.score === 1)
+          ? ' to match'
+          : ' to beat')
       : shots(match.shots.length) + ' to watch';
   open(
     t.name,
@@ -569,6 +820,7 @@ function incoming(raw: string) {
 function init() {
   panel.onclose = () => {
     if (!panel.open) {
+      capture?.abort();
       g.setBlocked(false);
       g.canvas.focus({ preventScroll: true });
     }
@@ -658,6 +910,10 @@ function init() {
     }
     requestChange(() => start(g.match.table.data, 'solo'));
   });
+  action('one', () => {
+    if (g.match.mode === 'break' && !g.replay) trickShots();
+    else requestChange(() => start(g.match.table.data, 'break'));
+  });
   action('daily', () => {
     if (g.match.mode === 'daily' && day === dateKey() && !g.replay) {
       toast('Today’s table · ' + day + ' UTC');
@@ -672,7 +928,7 @@ function init() {
   action('spin', spin);
   action('share', share);
   action('reset', restart);
-  action('watch', () => watch(mine()));
+  action('watch', () => (g.match.shots.length ? watch(mine()) : trickShots()));
   action('play', () => g.pauseReplay());
   action('speed', () => {
     const r = g.replay;

@@ -1,5 +1,5 @@
 import type { Finish } from './material.ts';
-import { dateKey } from './table.ts';
+import { dateKey, lookup } from './table.ts';
 
 export interface Settings {
   audio: boolean;
@@ -9,6 +9,7 @@ export interface Settings {
 }
 export interface Book {
   best: Record<string, number>;
+  breaks: Record<string, number>;
   daily: Record<string, number>;
   wins: number;
   pots: number;
@@ -20,9 +21,25 @@ export interface Book {
 }
 const key = 'pocket-atlas-v1';
 
+function scores(raw: unknown, kind: 'best' | 'breaks' | 'daily') {
+  const result: Record<string, number> = {};
+  if (raw && typeof raw === 'object')
+    for (const [id, count] of Object.entries(raw)) {
+      const validKey = kind === 'daily' ? /^20\d\d-\d\d-\d\d$/.test(id) : lookup.has(id);
+      if (
+        validKey &&
+        Number.isSafeInteger(count) &&
+        (kind === 'breaks' ? count >= 0 && count <= 6 : count > 0)
+      )
+        result[id] = count;
+    }
+  return result;
+}
+
 export function openBook(): Book {
   const base: Book = {
     best: {},
+    breaks: {},
     daily: {},
     wins: 0,
     pots: 0,
@@ -39,15 +56,17 @@ export function openBook(): Book {
   };
   try {
     const data = JSON.parse(localStorage.getItem(key) ?? 'null');
-    if (
-      data &&
-      data.best &&
-      data.daily &&
-      typeof data.rack === 'string' &&
-      data.settings &&
-      ['emerald', 'marine', 'wine'].includes(data.settings.finish)
-    )
-      return { ...base, ...data, settings: { ...base.settings, ...data.settings } };
+    if (data && typeof data === 'object') {
+      for (const k of ['daily', 'breaks', 'best'] as const) base[k] = scores(data[k], k);
+      for (const k of ['wins', 'pots', 'longest', 'games'] as const)
+        if (Number.isSafeInteger(data[k]) && data[k] >= 0) base[k] = data[k];
+      for (const k of ['rack', 'last'] as const)
+        if (typeof data[k] === 'string' && data[k].length <= 3500) base[k] = data[k];
+      for (const k of ['audio', 'guide', 'reduced'] as const)
+        if (typeof data.settings?.[k] === 'boolean') base.settings[k] = data.settings[k];
+      const finish = data.settings?.finish;
+      if (['emerald', 'marine', 'wine'].includes(finish)) base.settings.finish = finish;
+    }
   } catch {
     /* A private tab can play without persistent storage. */
   }
