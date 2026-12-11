@@ -19,7 +19,7 @@ export interface Book {
   last: string;
   settings: Settings;
 }
-const key = 'pocket-atlas-v1';
+const storageSlot = 'pocket-atlas-v1';
 
 function scores(raw: unknown, kind: 'best' | 'breaks' | 'daily') {
   const result: Record<string, number> = {};
@@ -55,7 +55,7 @@ export function openBook(): Book {
     },
   };
   try {
-    const data = JSON.parse(localStorage.getItem(key) ?? 'null');
+    const data = JSON.parse(localStorage.getItem(storageSlot) ?? 'null');
     if (data && typeof data === 'object') {
       for (const k of ['daily', 'breaks', 'best'] as const) base[k] = scores(data[k], k);
       for (const k of ['wins', 'pots', 'longest', 'games'] as const)
@@ -74,7 +74,7 @@ export function openBook(): Book {
 }
 export function save(book: Book) {
   try {
-    localStorage.setItem(key, JSON.stringify(book));
+    localStorage.setItem(storageSlot, JSON.stringify(book));
     return true;
   } catch {
     return false;
